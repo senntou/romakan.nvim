@@ -3,6 +3,7 @@
 ローマ字を漢字かな交じり文に変換する Neovim プラグイン。
 
 文字単位の小さな BERT (約3200万パラメータ) を C で書いた推論サーバーで CPU 実行する。
+さらに辞書 (約24万語) で語の区切りと表記を縛り、モデルの確率が一番高い組み合わせを選ぶ。
 Python も GPU も要らない。英語はそのまま残るので `koregitdepushsiteoite.` → `これgitでpushしておいて。` のように混ぜて打てる。
 
 ## 必要なもの
@@ -25,8 +26,8 @@ Python も GPU も要らない。英語はそのまま残るので `koregitdepus
 }
 ```
 
-`build` で C のサーバーをビルドし、モデル (64MB) を Releases から `build/` にダウンロードする。
-モデルの URL が変わったときだけダウンロードし直す。
+`build` で C のサーバーをビルドし、モデル (64MB) と辞書 (9MB) を Releases から `build/` にダウンロードする。
+URL が変わったものだけダウンロードし直す。
 
 ## 使い方
 
@@ -34,7 +35,7 @@ Python も GPU も要らない。英語はそのまま残るので `koregitdepus
   プラグインはキーを割り当てないので、上の例のように insert モードのキー (`<C-k>` など) に割り当てる
 - `:RomakanAuto [on|off]`: 自動変換のオンオフ (引数なしで切り替え)
 - `:RomakanConvert {ローマ字}`: 変換結果を表示する
-- `:RomakanInstall[!]`: ビルドとモデルのダウンロード (`!` で同じモデルも落とし直す)
+- `:RomakanInstall[!]`: ビルドとモデル・辞書のダウンロード (`!` で同じものも落とし直す)
 - `:RomakanRestart`: 変換サーバーを再起動する
 
 ## 自動変換 (`:RomakanAuto`)
@@ -71,10 +72,17 @@ opts = {
 `vim.b.romakan_auto = true / false` でバッファごとに強制的にオン・オフできる (`:RomakanAuto` がオンのとき)。
 `enabled = true` にするなら、lazy.nvim では `cmd` で遅延読み込みせず `event = "InsertEnter"` などで読み込む。
 
-## モデルの更新
+## 辞書
 
-学習済みの `model.pt` を変換して Releases に上げ、`lua/romakan/init.lua` の `model_url` を書き換える。
+`opts.dict_url = false` にすると辞書を使わず、各打鍵でモデルの 1 番の字を並べる (速さはほぼ同じ)。
+
+## モデルと辞書の更新
+
+学習済みの `model.pt` と辞書を変換して Releases の同じタグに上げ、
+`lua/romakan/init.lua` の `model_url` と `dict_url` を書き換える。
+辞書は学習時の打ち方の表と表記の置き方に合わせてあるので、学習側 (nvimjap) の `scripts` が要る。
 
 ```sh
 python tools/export.py model.pt build/model.bin   # torch が要るのはここだけ
+python tools/export_dict.py <nvimjap>/scripts <nvimjap>/data/dict/corpus.tsv build/dict.txt
 ```

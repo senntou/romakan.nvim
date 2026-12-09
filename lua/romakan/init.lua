@@ -13,6 +13,8 @@ local M = {}
 M.opts = {
   cc = "cc",
   model_url = "https://github.com/senntou/romakan.nvim/releases/download/v1/model.bin",
+  -- 辞書で語の区切りと表記を縛る (csrc/romakan.c)。false なら使わず、各打鍵の 1 番を並べる
+  dict_url = "https://github.com/senntou/romakan.nvim/releases/download/v1/dict.txt",
   startup_timeout = 60000, -- ms
   timeout = 5000, -- ms
   auto = {
@@ -72,16 +74,16 @@ function M.setup(opts)
     local ok, err = server.start(M.opts)
     if not ok then notify_err(err) end
   end, { desc = "romakan: 変換サーバーを再起動" })
-  -- ! を付けると、同じモデルでもダウンロードし直す
+  -- ! を付けると、同じモデル・辞書でもダウンロードし直す
   vim.api.nvim_create_user_command("RomakanInstall", function(a)
     local ok, err = install.build(M.opts)
     if not ok then return notify_err(err) end
     if not a.bang and install.downloaded(M.opts) then
       server.stop()
-      return vim.notify("romakan: ビルドした。モデルは最新")
+      return vim.notify("romakan: ビルドした。モデルと辞書は最新")
     end
-    vim.notify("romakan: モデルをダウンロード中… (64MB)")
-    install.download(M.opts, function(e)
+    vim.notify("romakan: モデルと辞書をダウンロード中… (64MB + 9MB)")
+    install.download(M.opts, a.bang, function(e)
       if e then return notify_err(e) end
       server.stop()
       vim.notify("romakan: インストール完了")

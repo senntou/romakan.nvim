@@ -1,7 +1,8 @@
 /* romakan の変換サーバー。文字単位 BERT の推論を C だけで行う。
  *
  *   ビルド: cc -O3 -march=native -ffast-math -o romakan romakan.c -lm
- *   起動:   romakan <model.bin>     (model.bin は tools/export.py で作る)
+ *   起動:   romakan <model.bin> [<dict.txt>]
+ *           (model.bin は tools/export.py、dict.txt は tools/export_dict.py で作る)
  *   起動完了: "ready\n"
  *   要求:     "<id>\t<text>\n"
  *   応答:     "<id>\t<変換結果>\n"
@@ -10,6 +11,8 @@
  *   nvim 側は前の行を文脈に含めて送り、入力の位置と出力の対応を取るのに使う。
  *
  * ASCII 以外の文字はモデルに渡さずそのまま残す。長い ASCII 部分は文末で区切って変換する。
+ * 辞書を渡すと、各打鍵の 1 番を並べる代わりに、辞書の語で区切った候補をモデルの確率で採点して
+ * 一番よい道を選ぶ (nvimjap の scripts/decode.py と同じ)。
  */
 #define _POSIX_C_SOURCE 200809L
 #include <math.h>
@@ -182,12 +185,11 @@ static void rope(float *q, const float *co, const float *si) {
   }
 }
 
-/* ASCII の s[0..L) を変換して、文字の番号を ids に入れる */
-static void predict(const char *s, int L, int *ids) {
+/* ASCII の s[0..L) を変換して、各位置の各文字の logit を logit[L][V] に入れる */
+static void predict(const char *s, int L, float *logit) {
   size_t n = (size_t)L * D * sizeof(float);
   float *x = alloc(n), *h = alloc(n), *att = alloc(n), *big = alloc(4 * n);
   float *co = alloc(n), *si = alloc(n), *w = alloc(L * sizeof(float));
-  float *logit = alloc((size_t)L * V * sizeof(float));
   for (int i = 0; i < L; i++) {
     memcpy(x + (size_t)i * D, emb + (size_t)(s[i] & 127) * D, D * sizeof(float));
     for (int k = 0; k < HD / 2; k++) {
@@ -232,20 +234,315 @@ static void predict(const char *s, int L, int *ids) {
   }
   layernorm(&norm, L, x, h);
   linear(&out, L, h, logit);
-  for (int i = 0; i < L; i++) {
-    const float *l = logit + (size_t)i * V;
-    ids[i] = 0;
-    for (int c = 1; c < V; c++) if (l[c] > l[ids[i]]) ids[i] = c;
+  free(x); free(h); free(att); free(big); free(co); free(si); free(w);
+}
+
+/* ---- 辞書で縛った変換 (nvimjap の scripts/decode.py と同じ) ----
+ * 各位置から出る「辺」(終わりの位置と、その間の各打鍵に置く文字) を作り、
+ * 辺の点数 = 各打鍵に置く文字の log 確率の和 - 罰則 で一番よい道を選ぶ。辺は:
+ *   辞書の語     読みの前方一致で絞りながら、ローマ字をかな1単位ずつ読む。表記の置き方は学習時と同じ
+ *   かな1単位    ひらがな / カタカナ
+ *   1 打鍵       記号 (. -> 。 など)、英字はそのまま (罰則 0.5)、空白は消してもよい
+ *   逃げ道       モデルの 1 番をそのまま (罰則 FALLBACK)
+ */
+
+#ifndef FALLBACK
+#define FALLBACK 0.25 /* 逃げ道の罰則。0 なら辞書なしと同じ。大きいと誤字のある入力で字が抜けやすい */
+#endif
+#ifndef PRIOR
+#define PRIOR 0.0 /* 辞書の語の回数 n に対する加点 PRIOR * log(n) */
+#endif
+#define MAXK (2 * MAXLEN) /* 読みの最大の字数 (1 打鍵でかな 2 字まで) */
+
+typedef struct { char ro[5], kana[16]; int n, hira[4], kata[4]; } Unit; /* ローマ字 -> かな1単位 */
+typedef struct { const char *s; int len, first, nw; } Reading;  /* 読みと、その語 words[first..first+nw) */
+typedef struct { int count, off; } Word; /* pool[off..]: 断片の数, (漢字か, 読みの字数, 表記の字数, 表記の文字...)... */
+
+static int has_dict;
+static int *cp_ids, ncp; /* (コードポイント, 文字の番号) の組を並べたもの */
+static Unit *units;
+static int nunits, unit_n, unit_tu; /* unit_n: ん, unit_tu: っ */
+static int sym[128];                /* 記号の全角の文字の番号 */
+static Reading *readings;
+static int nreadings;
+static Word *words;
+static int *pool;
+
+/* UTF-8 を 1 字読んで、そのバイト数を返す */
+static int utf8(const char *s, int *cp) {
+  const unsigned char *u = (const unsigned char *)s;
+  if (u[0] < 0x80) { *cp = u[0]; return 1; }
+  if (u[0] < 0xe0) { *cp = (u[0] & 31) << 6 | (u[1] & 63); return 2; }
+  if (u[0] < 0xf0) { *cp = (u[0] & 15) << 12 | (u[1] & 63) << 6 | (u[2] & 63); return 3; }
+  *cp = (u[0] & 7) << 18 | (u[1] & 63) << 12 | (u[2] & 63) << 6 | (u[3] & 63);
+  return 4;
+}
+
+static int cmp_int2(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+
+/* コードポイントの文字の番号。モデルが出せない字なら -1 */
+static int char_id(int cp) {
+  int key[2] = { cp, 0 };
+  const int *r = bsearch(key, cp_ids, ncp, 2 * sizeof(int), cmp_int2);
+  return r ? r[1] : -1;
+}
+
+static int add_unit(const char *ro, const char *kana) {
+  Unit *u = units + nunits;
+  if (strlen(ro) > 4 || strlen(kana) > 15) die("辞書の形式が違う");
+  strcpy(u->ro, ro); strcpy(u->kana, kana);
+  u->n = 0;
+  for (const char *k = kana; *k;) {
+    int cp;
+    if (u->n == 4) die("辞書の形式が違う");
+    k += utf8(k, &cp);
+    u->hira[u->n] = char_id(cp);
+    u->kata[u->n++] = char_id(cp >= 0x3041 && cp <= 0x3096 ? cp + 96 : cp); /* ぁ-ゖ -> ァ-ヶ */
   }
-  free(x); free(h); free(att); free(big); free(co); free(si); free(w); free(logit);
+  return nunits++;
+}
+
+static void load_dict(const char *path) {
+  FILE *f = fopen(path, "r");
+  char *line = NULL;
+  size_t cap = 0, npool = 0, cpool = 1 << 20;
+  int nwords = 0, cwords = 1 << 16, cunits = 64, creadings = 1 << 16;
+  ssize_t len;
+  if (!f) die("辞書が開けない");
+  if (getline(&line, &cap, f) <= 0 || strcmp(line, "RMD1\n")) die("辞書の形式が違う");
+  cp_ids = alloc((size_t)V * 2 * sizeof(int));
+  for (int i = 1; i < V; i++) { /* 1 字の文字だけ */
+    int cp, n = utf8(chars[i], &cp);
+    if (!chars[i][n]) { cp_ids[2 * ncp] = cp; cp_ids[2 * ncp++ + 1] = i; }
+  }
+  qsort(cp_ids, ncp, 2 * sizeof(int), cmp_int2);
+  for (int i = 0; i < 128; i++) sym[i] = -1;
+  units = malloc(cunits * sizeof(Unit));
+  words = malloc(cwords * sizeof(Word));
+  readings = malloc(creadings * sizeof(Reading));
+  pool = malloc(cpool * sizeof(int));
+  while ((len = getline(&line, &cap, f)) > 0) {
+    char *fld[1024];
+    int nf = 0;
+    if (line[len - 1] == '\n') line[--len] = 0;
+    if (line[0] == '#') continue; /* 出典などの注記 */
+    for (char *p = line; nf < 1024;) {
+      fld[nf++] = p;
+      if (!(p = strchr(p, '\t'))) break;
+      *p++ = 0;
+    }
+    if (!strcmp(fld[0], "U") && nf == 3) {
+      if (nunits + 2 >= cunits) units = realloc(units, (cunits *= 2) * sizeof(Unit));
+      add_unit(fld[1], fld[2]);
+    } else if (!strcmp(fld[0], "S") && nf == 3) {
+      int cp;
+      utf8(fld[2], &cp);
+      if (strlen(fld[1]) != 1 || fld[1][0] & 0x80) die("辞書の形式が違う");
+      sym[(int)fld[1][0]] = char_id(cp);
+    } else if (!strcmp(fld[0], "W") && nf >= 6 && (nf - 3) % 3 == 0) {
+      if (nwords == cwords) words = realloc(words, (cwords *= 2) * sizeof(Word));
+      if (npool + len + 4 > cpool) pool = realloc(pool, (cpool = 2 * (npool + len + 4)) * sizeof(int));
+      if (!readings || !nreadings || strcmp(readings[nreadings - 1].s, fld[1])) {
+        if (nreadings && strcmp(readings[nreadings - 1].s, fld[1]) > 0) die("辞書が読みの順に並んでいない");
+        if (nreadings == creadings) readings = realloc(readings, (creadings *= 2) * sizeof(Reading));
+        readings[nreadings++] = (Reading){ strdup(fld[1]), (int)strlen(fld[1]), nwords, 0 };
+      }
+      readings[nreadings - 1].nw++;
+      words[nwords] = (Word){ atoi(fld[2]), (int)npool };
+      pool[npool++] = (nf - 3) / 3;
+      for (int i = 3; i < nf; i += 3) {
+        size_t at = npool;
+        pool[npool++] = atoi(fld[i + 2]); pool[npool++] = atoi(fld[i + 1]); pool[npool++] = 0;
+        for (const char *p = fld[i]; *p; pool[at + 2]++) {
+          int cp;
+          p += utf8(p, &cp);
+          pool[npool++] = char_id(cp);
+        }
+      }
+      nwords++;
+    } else die("辞書の形式が違う");
+  }
+  if (!units || !nreadings) die("辞書の形式が違う");
+  unit_n = add_unit("", "ん");
+  unit_tu = add_unit("", "っ");
+  free(line);
+  fclose(f);
+  has_dict = 1;
+}
+
+/* 読みの並びで k[0..kl) 以上の最初のもの */
+static int lower_bound(const char *k, int kl) {
+  int lo = 0, hi = nreadings;
+  while (lo < hi) {
+    int mid = (lo + hi) / 2, c = strncmp(readings[mid].s, k, kl);
+    if (c < 0 || (c == 0 && readings[mid].len < kl)) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
+
+/* ---- 1 つの塊の変換 ---- */
+
+typedef struct { int u, end; } Step; /* 位置からかな1単位 u を打つと end まで進む */
+typedef struct { int u, a, b; } PathStep;
+
+static const char *X; /* 変換する ASCII 文字列 */
+static int N;
+static const float *LP; /* log 確率 [N][V] */
+static double best[MAXLEN + 1];
+static int back[MAXLEN + 1], lab[MAXLEN + 1][MAXLEN]; /* lab[q][i]: q に入る最良の辺が位置 i に置く文字 */
+static Step steps[MAXLEN][32];
+static int nsteps[MAXLEN];
+
+/* 辺 p -> q。ids[0..q-p) は各打鍵に置く文字 (0 は何も出さない、-1 は出せない字) */
+static void relax(int p, int q, const int *ids, double pen) {
+  double sc = -pen;
+  for (int i = p; i < q; i++) {
+    if (ids[i - p] < 0) return;
+    sc += LP[(size_t)i * V + ids[i - p]];
+  }
+  if (best[p] + sc > best[q]) {
+    best[q] = best[p] + sc; back[q] = p;
+    memcpy(lab[q] + p, ids, (q - p) * sizeof(int));
+  }
+}
+
+static void add_step(int p, int u, int end) {
+  if (nsteps[p] < 32) steps[p][nsteps[p]++] = (Step){ u, end };
+}
+
+/* 位置 p から打てるかな1単位 (decode.py の units) */
+static void find_steps(int p) {
+  char y[5];
+  nsteps[p] = 0;
+  for (int L = 1; L <= 4 && p + L <= N; L++) {
+    int alpha = 1;
+    for (int j = 0; j < L; j++) {
+      y[j] = X[p + j];
+      if (!((y[j] | 32) >= 'a' && (y[j] | 32) <= 'z')) alpha = 0;
+    }
+    y[L] = 0;
+    if (alpha) for (int j = 0; j < L; j++) y[j] |= 32;
+    for (int u = 0; u < nunits; u++) if (units[u].ro[0] && !strcmp(units[u].ro, y)) add_step(p, u, p + L);
+  }
+  if (X[p] == 'n') {
+    if (p + 1 < N && (X[p + 1] == 'n' || X[p + 1] == '\'')) add_step(p, unit_n, p + 2);
+    if (p + 1 == N || !strchr("aiueoyn", X[p + 1])) add_step(p, unit_n, p + 1);
+  }
+  if (p + 1 < N && X[p] == X[p + 1] && ((X[p] | 32) >= 'a' && (X[p] | 32) <= 'z') && !strchr("aiueon", X[p]))
+    add_step(p, unit_tu, p + 1);
+}
+
+/* 辞書の語 w を、読みを打った道 path に置く (decode.py の labels)。置けたら辺を足す */
+static void place(int p, int q, const PathStep *path, int depth, const Word *w) {
+  static int sa[MAXK], sb[MAXK], head[MAXK], ids[MAXLEN];
+  int K = 0, i = 0, u = 0;
+  const int *x = pool + w->off;
+  for (int d = 0; d < depth; d++)
+    for (int j = 0; j < units[path[d].u].n; j++) { sa[K] = path[d].a; sb[K] = path[d].b; head[K++] = j == 0; }
+  for (int j = p; j < q; j++) ids[j - p] = 0;
+  for (int np = *x++; np--;) {
+    int run = x[0], pk = x[1], ns = x[2], e;
+    const int *s = x + 3;
+    x += 3 + ns;
+    if (!pk || i >= K || !head[i]) return;
+    e = i + pk;
+    if (e > K || (e < K && !head[e])) return;
+    if (run) {
+      if (ns > sb[e - 1] - sa[i]) return;
+      for (int j = 0; j < ns; j++) ids[sa[i] + j - p] = s[j];
+    } else {
+      if (ns != pk) return;
+      for (int j = 0; j < ns; j++) {
+        u = head[i + j] ? 0 : u + 1;
+        if (sa[i + j] + u >= sb[i + j]) return;
+        ids[sa[i + j] + u - p] = s[j];
+      }
+    }
+    i = e;
+  }
+  if (i != K) return;
+  relax(p, q, ids, -PRIOR * log(w->count));
+}
+
+/* 位置 p から辞書の読みをたどる。k[0..kl) はここまでの読み */
+static void search(int p, int q, char *k, int kl, PathStep *path, int depth) {
+  if (kl) {
+    int r = lower_bound(k, kl);
+    if (r < nreadings && readings[r].len == kl && !strncmp(readings[r].s, k, kl))
+      for (int j = 0; j < readings[r].nw; j++) place(p, q, path, depth, words + readings[r].first + j);
+  }
+  if (q >= N || depth >= MAXK) return;
+  for (int j = 0; j < nsteps[q]; j++) {
+    const Unit *u = units + steps[q][j].u;
+    int ul = (int)strlen(u->kana), r;
+    if (kl + ul >= 4 * MAXK) continue;
+    memcpy(k + kl, u->kana, ul);
+    r = lower_bound(k, kl + ul);
+    if (r < nreadings && !strncmp(readings[r].s, k, kl + ul)) {
+      path[depth] = (PathStep){ steps[q][j].u, q, steps[q][j].end };
+      search(p, steps[q][j].end, k, kl + ul, path, depth + 1);
+    }
+  }
+}
+
+/* s[0..n) を辞書で縛って変換し、各打鍵に置く文字を ids に入れる。logit は log 確率に書き換える */
+static void decode(const char *s, int n, float *logit, int *ids) {
+  static char k[4 * MAXK];
+  static PathStep path[MAXK];
+  X = s; N = n; LP = logit;
+  for (int i = 0; i < n; i++) { /* log_softmax */
+    float *l = logit + (size_t)i * V, max = l[0];
+    double sum = 0;
+    for (int c = 1; c < V; c++) if (l[c] > max) max = l[c];
+    for (int c = 0; c < V; c++) sum += exp(l[c] - max);
+    float z = max + (float)log(sum);
+    for (int c = 0; c < V; c++) l[c] -= z;
+  }
+  for (int p = 0; p < n; p++) find_steps(p);
+  best[0] = 0;
+  for (int q = 1; q <= n; q++) best[q] = -1e300;
+  for (int p = 0; p < n; p++) {
+    const float *l = logit + (size_t)p * V;
+    int c = (unsigned char)s[p], one, a = 0;
+    if (best[p] < -1e299) continue;
+    search(p, p, k, 0, path, 0);
+    for (int j = 0; j < nsteps[p]; j++) { /* かな1単位 */
+      const Unit *u = units + steps[p][j].u;
+      int ids[MAXLEN] = { 0 }, r = steps[p][j].end;
+      if (u->n > r - p) continue;
+      memcpy(ids, u->hira, u->n * sizeof(int)); relax(p, r, ids, 0);
+      memcpy(ids, u->kata, u->n * sizeof(int)); relax(p, r, ids, 0);
+    }
+    if (c == ' ') relax(p, p + 1, (int[]){ 0 }, 0);
+    one = char_id(c);
+    if ((c | 32) >= 'a' && (c | 32) <= 'z') relax(p, p + 1, &one, 0.5);
+    else {
+      relax(p, p + 1, &one, 0);
+      if (sym[c] >= 0) relax(p, p + 1, &sym[c], 0);
+    }
+    for (int v = 1; v < V; v++) if (l[v] > l[a]) a = v; /* 逃げ道 */
+    relax(p, p + 1, &a, FALLBACK);
+  }
+  for (int q = n; q > 0; q = back[q])
+    for (int i = back[q]; i < q; i++) ids[i] = lab[q][i];
 }
 
 /* ---- 文字列の処理 ---- */
 
 static void convert_chunk(const char *s, int n) {
   int ids[MAXLEN];
+  float *logit;
   if (n <= 0) return;
-  predict(s, n, ids);
+  logit = alloc((size_t)n * V * sizeof(float));
+  predict(s, n, logit);
+  if (has_dict) decode(s, n, logit, ids);
+  else
+    for (int i = 0; i < n; i++) { /* 各打鍵の 1 番 */
+      const float *l = logit + (size_t)i * V;
+      ids[i] = 0;
+      for (int c = 1; c < V; c++) if (l[c] > l[ids[i]]) ids[i] = c;
+    }
+  free(logit);
   for (int i = 0; i < n; i++) {
     fputs(chars[ids[i]], stdout);
     if (per_pos) putchar(0x1f);
@@ -286,8 +583,9 @@ int main(int argc, char **argv) {
   char *line = NULL;
   size_t cap = 0;
   ssize_t n;
-  if (argc != 2) die("使い方: romakan <model.bin>");
+  if (argc < 2 || argc > 3) die("使い方: romakan <model.bin> [<dict.txt>]");
   load(argv[1]);
+  if (argc == 3) load_dict(argv[2]);
   puts("ready"); fflush(stdout);
   while ((n = getline(&line, &cap, stdin)) > 0) { /* nvim が終了すると EOF になる */
     if (line[n - 1] == '\n') line[n - 1] = 0;

@@ -55,7 +55,7 @@ function M.start(opts)
   ready, exited, pending, results, callbacks, stderr = false, nil, "", {}, {}, {}
   gen = gen + 1
   local g = gen
-  local ok, obj = pcall(vim.system, { p.bin, p.model }, {
+  local ok, obj = pcall(vim.system, { p.bin, p.model, install.dict(opts) }, {
     stdin = true,
     stdout = function(_, d) if d and g == gen then on_stdout(d) end end,
     stderr = function(_, d) if d and g == gen then table.insert(stderr, d) end end,
