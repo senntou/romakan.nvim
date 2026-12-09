@@ -86,3 +86,9 @@ opts = {
 python tools/export.py model.pt build/model.bin   # torch が要るのはここだけ
 python tools/export_dict.py <nvimjap>/scripts <nvimjap>/data/dict/corpus.tsv build/dict.txt
 ```
+
+## ライセンス
+
+コードは MIT ライセンス ([LICENSE](LICENSE))。
+モデルと辞書は FineWeb2 (ODC-By 1.0) と Sudachi 辞書 (Apache License 2.0) から作っている。
+元データと出典の表示は [DATA_LICENSE.md](DATA_LICENSE.md) を参照。
