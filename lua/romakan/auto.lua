@@ -83,7 +83,8 @@ local function normalize(buf, cursor)
       while i < e do -- ASCII の部分ごとに分ける
         local j = i
         while j < e and line:byte(j + 1) < 128 do j = j + 1 end
-        if j > i then table.insert(parts, { row = r, col = i, end_col = j, from = r1 == r2 and id, at = i - c1 }) end
+        -- 結果を引き継げるのは元の範囲の先頭の行だけ（Enter で分かれたとき）
+        if j > i then table.insert(parts, { row = r, col = i, end_col = j, from = r == r1 and id, at = r == r1 and i - c1 }) end
         i = j
         while i < e and line:byte(i + 1) >= 128 do i = i + 1 end
       end
@@ -119,7 +120,7 @@ local function normalize(buf, cursor)
       keep[id] = true
       local res = p.from and st.res[p.from]
       -- 元の範囲の結果が今の文字列のものなら、切り出して引き継ぐ
-      if res and p.at and #res.src >= p.at + p.end_col - p.col then
+      if res and p.at and #res.src >= p.at + p.end_col - p.col then -- (at が nil ならまとめた範囲)
         local text = line_of(buf, p.row):sub(p.col + 1, p.end_col)
         if res.src:sub(p.at + 1, p.at + #text) == text then
           st.res[id] = { src = text, outs = { unpack(res.outs, p.at + 1, p.at + #text) } }
@@ -200,6 +201,11 @@ local function ctx_line(buf, row)
   return { row = row, text = line, fixed = 0, base = 0 }
 end
 
+--- markdown のリスト・見出し・引用で始まる行。前の行とつなぐと記号が文の途中に来る ("- " が「ー」になる)
+local function block_start(text)
+  return text:find("^%s*[-*+>]%s") or text:find("^%s*%d+[.)]%s") or text:find("^%s*#+%s")
+end
+
 --- 行 l の text の s+1..e バイト目を文脈の一片にする
 local function piece(l, s, e)
   return { row = l.row, text = l.text:sub(s + 1, e), off = s, fixed = l.fixed, base = l.base }
@@ -224,7 +230,7 @@ local function window(buf, row, col)
   local s, e = k, k
   while s > 0 and l.text:byte(s) < 128 do s = s - 1 end
   while e < #l.text and l.text:byte(e + 1) < 128 do e = e + 1 end
-  local at_bol = s == 0
+  local at_bol = s == 0 and not block_start(l.text)
   while s < e and is_space(l.text:byte(s + 1)) do s = s + 1 end
   local pieces = { piece(l, s, e) }
   local total, cuts = e - s, {}
@@ -245,7 +251,7 @@ local function window(buf, row, col)
     while e > 0 and is_space(pl.text:byte(e)) do e = e - 1 end
     s = e
     while s > 0 and pl.text:byte(s) < 128 do s = s - 1 end
-    at_bol = s == 0
+    at_bol = s == 0 and not block_start(pl.text)
     while s < e and is_space(pl.text:byte(s + 1)) do s = s + 1 end
     if s == e then break end
     if cfg.auto.sentence_break and pl.text:sub(e, e):find("[.!?]") then break end
@@ -479,11 +485,16 @@ function M.setup(opts)
     overflow(a.buf)
     render(a.buf)
   end })
-  -- insert モードを抜けたら確定する。InsertLeave は <C-c> では来ず、<C-o> でも来るので ModeChanged で見る
+  -- insert モードを抜けて normal / visual / select モードになったら確定する。
+  -- InsertLeave は <C-c> では来ず、<C-o> でも来るので ModeChanged で見る。
+  -- コマンドラインモードへは確定しない。<C-r>= を使うマッピング (auto-pairs のスペースや <CR> など) は
+  -- 打つたびに一瞬コマンドラインモードに入って insert に戻る
   local function ins(m) return m:find("^[iR]") or m:find("^ni") end
   vim.api.nvim_create_autocmd("ModeChanged", { group = group, callback = function(a)
     local e = vim.v.event
-    if bufs[a.buf] and ins(e.old_mode) and not ins(e.new_mode) then M.commit(a.buf) end
+    if bufs[a.buf] and ins(e.old_mode) and e.new_mode:find("^[nvVsS\22\19]") and not ins(e.new_mode) then
+      M.commit(a.buf)
+    end
   end })
   vim.api.nvim_create_autocmd("BufWipeout", { group = group, callback = function(a) bufs[a.buf] = nil end })
   if opts.auto.enabled then M.enable() end
