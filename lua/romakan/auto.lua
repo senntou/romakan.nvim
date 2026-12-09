@@ -151,10 +151,10 @@ local function ranges(buf)
   return list
 end
 
---- 表示する文字列。先頭から変換結果にし、残りはローマ字のまま見せる。変換結果にするのは
---- 送ったときから変わっていない先頭で、limit バイト目まで（カーソルの手前はローマ字のまま見せる）
+--- 先頭の何バイトを変換結果で見せるか。送ったときから変わっていない先頭で、limit バイト目まで
+--- （カーソルの手前はローマ字のまま見せる）。変換結果と、それに当たるバイト数を返す
 local function display(text, res, limit)
-  if not res then return text end
+  if not res then return "", 0 end
   local src, outs, p = res.src, res.outs, 0
   while p < #text and p < #src and text:byte(p + 1) == src:byte(p + 1) do p = p + 1 end
   if limit and limit < p then p = math.max(limit, 0) end
@@ -162,7 +162,36 @@ local function display(text, res, limit)
     -- 切るのは変換の単位の先頭。出力は読みの最初の文字の位置に出る（"ka" なら k に「か」、a は空）
     while p > 0 and outs[p + 1] == "" do p = p - 1 end
   end
-  return table.concat(outs, "", 1, p) .. text:sub(p + 1)
+  return table.concat(outs, "", 1, p), p
+end
+
+-- 日本語より幅が余ったローマ字は conceal で隠す (render)。そのために insert モードの間だけ
+-- 'conceallevel' を 2 以上にし、'concealcursor' に i を足す。win -> 元の値
+local saved_wo = {}
+
+local function conceal_on(buf)
+  for _, win in ipairs(vim.fn.win_findbuf(buf)) do
+    if not saved_wo[win] then
+      local o = { win = win, scope = "local" }
+      local lv, cc = vim.api.nvim_get_option_value("conceallevel", o), vim.api.nvim_get_option_value("concealcursor", o)
+      if lv < 2 or not cc:find("i") then
+        saved_wo[win] = { lv, cc }
+        vim.api.nvim_set_option_value("conceallevel", math.max(lv, 2), o)
+        vim.api.nvim_set_option_value("concealcursor", cc:find("i") and cc or cc .. "i", o)
+      end
+    end
+  end
+end
+
+local function conceal_off()
+  for win, v in pairs(saved_wo) do
+    if vim.api.nvim_win_is_valid(win) then
+      local o = { win = win, scope = "local" }
+      vim.api.nvim_set_option_value("conceallevel", v[1], o)
+      vim.api.nvim_set_option_value("concealcursor", v[2], o)
+    end
+  end
+  saved_wo = {}
 end
 
 local function render(buf)
@@ -176,21 +205,27 @@ local function render(buf)
     if cur and cur[1] == r.row and r.col <= cur[2] and cur[2] <= r.end_col then
       limit = cur[2] - r.col - (cfg.auto.raw_tail or 0)
     end
-    local disp = display(r.text, st.res[r.id], limit)
-    if r.text:find("\t") then -- タブは幅が場所で変わるので重ねない
-      vim.api.nvim_buf_set_extmark(buf, ns_view, r.row, r.col, { end_col = r.end_col, hl_group = cfg.auto.hl })
-    else
-      -- 日本語の方が幅が広ければ、範囲の後ろに空白を差し込んで、その上まで重ねる
-      local w = vim.fn.strdisplaywidth(disp)
-      if w > #r.text then
-        vim.api.nvim_buf_set_extmark(buf, ns_view, r.row, r.end_col, {
-          virt_text = { { (" "):rep(w - #r.text) } }, virt_text_pos = "inline", right_gravity = false,
+    local conv, p = display(r.text, st.res[r.id], limit)
+    if r.text:find("\t") then p = 0 end -- タブは幅が場所で変わるので重ねない
+    -- 変換結果にする先頭 p バイトの上に日本語を重ねる。日本語の方が幅が狭ければ、余ったローマ字を
+    -- conceal で隠す（空白で埋めると、カーソルが日本語から離れて見える）。広ければ空白を差し込む。
+    -- 日本語は inline で差し込まない。隠した文字も折り返しの幅には数えられるので、早く折り返してしまう
+    if p > 0 then
+      local w = vim.fn.strdisplaywidth(conv)
+      if w < p then
+        conceal_on(buf)
+        vim.api.nvim_buf_set_extmark(buf, ns_view, r.row, r.col + w, { end_col = r.col + p, conceal = "" })
+      elseif w > p then
+        vim.api.nvim_buf_set_extmark(buf, ns_view, r.row, r.col + p, {
+          virt_text = { { (" "):rep(w - p) } }, virt_text_pos = "inline", right_gravity = false,
         })
       end
       vim.api.nvim_buf_set_extmark(buf, ns_view, r.row, r.col, {
-        virt_text = { { disp .. (" "):rep(#r.text - w), cfg.auto.hl } }, virt_text_pos = "overlay",
-        hl_mode = "combine",
+        virt_text = { { conv, cfg.auto.hl } }, virt_text_pos = "overlay", hl_mode = "combine",
       })
+    end
+    if p < #r.text then -- 残りはローマ字のまま
+      vim.api.nvim_buf_set_extmark(buf, ns_view, r.row, r.col + p, { end_col = r.end_col, hl_group = cfg.auto.hl })
     end
   end
 end
@@ -500,8 +535,9 @@ function M.setup(opts)
   local function ins(m) return m:find("^[iR]") or m:find("^ni") end
   vim.api.nvim_create_autocmd("ModeChanged", { group = group, callback = function(a)
     local e = vim.v.event
-    if bufs[a.buf] and ins(e.old_mode) and e.new_mode:find("^[nvVsS\22\19]") and not ins(e.new_mode) then
-      M.commit(a.buf)
+    if ins(e.old_mode) and e.new_mode:find("^[nvVsS\22\19]") and not ins(e.new_mode) then
+      if bufs[a.buf] then M.commit(a.buf) end
+      conceal_off()
     end
   end })
   vim.api.nvim_create_autocmd("BufWipeout", { group = group, callback = function(a) bufs[a.buf] = nil end })
@@ -527,6 +563,7 @@ function M.disable()
       vim.api.nvim_buf_clear_namespace(buf, ns_view, 0, -1)
     end
   end
+  conceal_off()
 end
 
 -- テスト用
