@@ -1,7 +1,10 @@
 -- romakan: ローマ字 -> 漢字かな交じり文の変換 (文字単位 BERT を C で推論する。csrc/romakan.c)
---   insert モードの <C-k>: カーソル直前のローマ字（直前の日本語の後ろ、なければ行頭からカーソルまで）を変換する
+--   convert_before_cursor(): カーソル直前のローマ字（直前の日本語の後ろ、なければ行頭からカーソルまで）を
+--     変換する。キーは設定側で insert モードに割り当てる（README の例では <C-k>）
+--   :RomakanAuto: 打つそばから変換して重ねて表示し、insert モードを抜けたら確定する (auto.lua)
 --   英字はそのまま残るので koregitdepushsiteoite. のように混ぜて打てる
 --   u で変換前のローマ字に戻せる
+local auto = require("romakan.auto")
 local install = require("romakan.install")
 local server = require("romakan.server")
 
@@ -12,6 +15,16 @@ M.opts = {
   model_url = "https://github.com/senntou/romakan.nvim/releases/download/v1/model.bin",
   startup_timeout = 60000, -- ms
   timeout = 5000, -- ms
+  auto = {
+    enabled = false, -- 起動したときから :RomakanAuto をオンにするか
+    filetypes = nil, -- 自動変換するファイルタイプ。nil なら全部 (例: { "markdown", "text", "gitcommit" })
+    delay = 200, -- ms。入力が止まってこれだけたったら変換する
+    max_delay = 1000, -- ms。打ち続けていても、この間隔では変換する (nil で無効)
+    sentence_break = true, -- 前の行が . ! ? で終わっていたら、その行を文脈に入れない
+    max_pending = 448, -- 未確定部分の合計がこれを超えたら、古い方から確定する
+    commit_distance = 3, -- カーソルの行からこれより多く離れた行の未確定部分は確定する
+    hl = "RomakanPending", -- 未確定部分の表示（既定は下線）
+  },
 }
 
 local function notify_err(err)
@@ -42,8 +55,11 @@ function M.convert_before_cursor()
   vim.api.nvim_win_set_cursor(0, { row, s - 1 + #out })
 end
 
+--- 自動変換の未確定部分をすぐ確定する（insert モードのまま確定したいとき用）
+function M.commit() auto.commit() end
+
 function M.setup(opts)
-  M.opts = vim.tbl_extend("force", M.opts, opts or {})
+  M.opts = vim.tbl_deep_extend("force", M.opts, opts or {})
   M.opts.plugin_dir = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, "S").source:sub(2))))
 
   vim.api.nvim_create_user_command("RomakanConvert", function(a)
@@ -70,6 +86,14 @@ function M.setup(opts)
       vim.notify("romakan: インストール完了")
     end)
   end, { bang = true, desc = "romakan: ビルドとモデルのダウンロード" })
+  -- 引数なしで切り替え。on / off も指定できる
+  vim.api.nvim_create_user_command("RomakanAuto", function(a)
+    local on = ({ on = true, off = false })[a.args]
+    if on == nil then on = not auto.enabled end
+    if on then auto.enable() else auto.disable() end
+    vim.notify("romakan: 自動変換 " .. (on and "オン" or "オフ"))
+  end, { nargs = "?", complete = function() return { "on", "off" } end, desc = "romakan: 自動変換のオンオフ" })
+  auto.setup(M.opts)
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = vim.api.nvim_create_augroup("romakan", { clear = true }),
     callback = server.stop,

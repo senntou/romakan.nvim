@@ -5,6 +5,9 @@
  *   起動完了: "ready\n"
  *   要求:     "<id>\t<text>\n"
  *   応答:     "<id>\t<変換結果>\n"
+ *   <id> の末尾に p を付けると ("12p\t<text>\n")、入力の 1 バイトごとに出力を返す。
+ *   各バイトの出力の後ろに \x1f を付けてつなげる（空文字の出力もある）。
+ *   nvim 側は前の行を文脈に含めて送り、入力の位置と出力の対応を取るのに使う。
  *
  * ASCII 以外の文字はモデルに渡さずそのまま残す。長い ASCII 部分は文末で区切って変換する。
  */
@@ -38,6 +41,7 @@ static float *emb;
 static Block *blocks;
 static Norm norm;
 static Linear out;
+static int per_pos; /* 1 バイトごとに出力を区切る */
 
 static void die(const char *msg) { fprintf(stderr, "romakan: %s\n", msg); exit(1); }
 
@@ -242,7 +246,10 @@ static void convert_chunk(const char *s, int n) {
   int ids[MAXLEN];
   if (n <= 0) return;
   predict(s, n, ids);
-  for (int i = 0; i < n; i++) fputs(chars[ids[i]], stdout);
+  for (int i = 0; i < n; i++) {
+    fputs(chars[ids[i]], stdout);
+    if (per_pos) putchar(0x1f);
+  }
 }
 
 /* ASCII だけの s[0..n) を MAXLEN 以下に区切って変換する。なるべく . ! ? の後で切る */
@@ -269,7 +276,8 @@ static void convert(const char *s) {
     int n = 0, ascii = !(*s & 0x80), blank = 1;
     for (; s[n] && (!(s[n] & 0x80)) == ascii; n++) if (!strchr(" \t\r\v\f", s[n])) blank = 0;
     if (ascii && !blank) convert_ascii(s, n);
-    else fwrite(s, 1, n, stdout);
+    else if (!per_pos) fwrite(s, 1, n, stdout);
+    else for (int i = 0; i < n; i++) { putchar(s[i]); putchar(0x1f); }
     s += n;
   }
 }
@@ -285,6 +293,7 @@ int main(int argc, char **argv) {
     if (line[n - 1] == '\n') line[n - 1] = 0;
     char *text = strchr(line, '\t');
     if (!text) continue;
+    per_pos = text > line && text[-1] == 'p';
     fwrite(line, 1, ++text - line, stdout);
     convert(text);
     putchar('\n'); fflush(stdout);
