@@ -151,24 +151,32 @@ local function ranges(buf)
   return list
 end
 
---- 表示する文字列。結果が古ければ、送ったときから変わっていない先頭だけ変換結果にする
-local function display(text, res)
+--- 表示する文字列。先頭から変換結果にし、残りはローマ字のまま見せる。変換結果にするのは
+--- 送ったときから変わっていない先頭で、limit バイト目まで（カーソルの手前はローマ字のまま見せる）
+local function display(text, res, limit)
   if not res then return text end
-  local src, p = res.src, 0
+  local src, outs, p = res.src, res.outs, 0
   while p < #text and p < #src and text:byte(p + 1) == src:byte(p + 1) do p = p + 1 end
-  if p < #text or p < #src then
-    -- 末尾の空の出力は、続きの文字と合わせて1文字になるところかもしれない ("k" + "a")
-    while p > 0 and res.outs[p] == "" do p = p - 1 end
+  if limit and limit < p then p = math.max(limit, 0) end
+  if p < #src then
+    -- 切るのは変換の単位の先頭。出力は読みの最初の文字の位置に出る（"ka" なら k に「か」、a は空）
+    while p > 0 and outs[p + 1] == "" do p = p - 1 end
   end
-  return table.concat(res.outs, "", 1, p) .. text:sub(p + 1)
+  return table.concat(outs, "", 1, p) .. text:sub(p + 1)
 end
 
 local function render(buf)
   if not vim.api.nvim_buf_is_valid(buf) then return end
   local st = state(buf)
+  -- 今打っているところ（カーソルのある範囲）は、カーソルの手前 raw_tail 字をローマ字のまま見せる
+  local cur = buf == vim.api.nvim_get_current_buf() and vim.api.nvim_get_mode().mode:find("^i") and cursor()
   vim.api.nvim_buf_clear_namespace(buf, ns_view, 0, -1)
   for _, r in ipairs(ranges(buf)) do
-    local disp = display(r.text, st.res[r.id])
+    local limit
+    if cur and cur[1] == r.row and r.col <= cur[2] and cur[2] <= r.end_col then
+      limit = cur[2] - r.col - (cfg.auto.raw_tail or 0)
+    end
+    local disp = display(r.text, st.res[r.id], limit)
     if r.text:find("\t") then -- タブは幅が場所で変わるので重ねない
       vim.api.nvim_buf_set_extmark(buf, ns_view, r.row, r.col, { end_col = r.end_col, hl_group = cfg.auto.hl })
     else
