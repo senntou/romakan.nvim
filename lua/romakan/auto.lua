@@ -428,6 +428,31 @@ function M.commit(buf, pick)
   render(buf)
 end
 
+--- 文脈 w に、結果が今の文字列のものでない未確定部分があるか
+local function has_stale(buf, w)
+  local st = state(buf)
+  for _, en in ipairs(w.entries) do
+    local res = st.res[en.id]
+    if not (res and res.src == en.src) then return true end
+  end
+  return false
+end
+
+--- 結果が今の文字列のものでない未確定部分を一つ選び、それを含む文脈を返す（なければ nil）。
+--- 文脈に入れられないもの（長すぎる単語など）は選ばない。選ぶと何度も送り直すことになる
+local function stale_window(buf)
+  local st = state(buf)
+  for _, r in ipairs(ranges(buf)) do
+    local res = st.res[r.id]
+    if not (res and res.src == r.text) then
+      local w = window(buf, r.row, r.end_col)
+      for _, en in ipairs(w.entries) do
+        if en.id == r.id then return w end
+      end
+    end
+  end
+end
+
 local function send(buf)
   if inflight then
     -- 応答がなくなった要求は待たない
@@ -457,6 +482,9 @@ local function send(buf)
     end
   end
   if split then w = window(buf, cur[1] - 1, cur[2]) end
+  -- カーソルのところに変換し直すものがなければ、文脈が切れていてカーソルの文脈に入らない
+  -- 未確定部分 (Enter で次の行に移った . で終わる行など) を変換する
+  if not has_stale(buf, w) then w = stale_window(buf) or w end
   if #w.entries == 0 then return end
   local g = gen
   local req = { buf = buf, time = vim.uv.now() }
@@ -471,6 +499,8 @@ local function send(buf)
     end
     if dirty then
       dirty = false
+      M.schedule(buf)
+    elseif g == gen and stale_window(buf) then -- まだ変換し直すものが残っている
       M.schedule(buf)
     end
   end)
