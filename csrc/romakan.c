@@ -6,11 +6,15 @@
  *   起動完了: "ready\n"
  *   要求:     "<id>\t<text>\n"
  *   応答:     "<id>\t<変換結果>\n"
- *   <id> の末尾に p を付けると ("12p\t<text>\n")、入力の 1 バイトごとに出力を返す。
- *   各バイトの出力の後ろに \x1f を付けてつなげる（空文字の出力もある）。
- *   nvim 側は前の行を文脈に含めて送り、入力の位置と出力の対応を取るのに使う。
+ *   <id> の後ろに印の文字を付けられる ("12pg\t<text>\n")。
+ *     p  入力の 1 バイトごとに出力を返す。各バイトの出力の後ろに \x1f を付けてつなげる（空文字の出力もある）。
+ *        nvim 側は前の行を文脈に含めて送り、入力の位置と出力の対応を取るのに使う
+ *     g  (p と) 編集の単位 (かたまり) が始まるバイトの出力の前に \x1d を付ける。かたまりは
+ *        かな1単位、漢字の連なりは読みを割り振った1字ずつ (漢字 kanji -> 漢 kan / 字 ji)、ほかは1打鍵
+ *     c  ASCII 以外の部分をローマ字に戻して文脈としてつなげる (その部分の出力は入力のまま)。辞書が要る
+ *     r  変換せず、ASCII 以外の部分をローマ字に戻した文字列を返す
  *
- * ASCII 以外の文字はモデルに渡さずそのまま残す。長い ASCII 部分は文末で区切って変換する。
+ * ASCII 以外の文字は (c でなければ) モデルに渡さずそのまま残す。長い ASCII 部分は文末で区切って変換する。
  * 辞書を渡すと、各打鍵の 1 番を並べる代わりに、辞書の語で区切った候補をモデルの確率で採点して
  * 一番よい道を選ぶ (nvimjap の scripts/decode.py と同じ)。
  */
@@ -302,6 +306,8 @@ static int add_unit(const char *ro, const char *kana) {
   return nunits++;
 }
 
+static void surf_add(const char *s, const char *reading, int count);
+
 static void load_dict(const char *path) {
   FILE *f = fopen(path, "r");
   char *line = NULL;
@@ -359,6 +365,17 @@ static void load_dict(const char *path) {
           pool[npool++] = char_id(cp);
         }
       }
+      {
+        char surf[4096];
+        size_t sl = 0;
+        for (int i = 3; i < nf; i += 3) {
+          size_t l = strlen(fld[i]);
+          if (sl + l >= sizeof surf) break;
+          memcpy(surf + sl, fld[i], l); sl += l;
+        }
+        surf[sl] = 0;
+        surf_add(surf, readings[nreadings - 1].s, words[nwords].count);
+      }
       nwords++;
     } else die("辞書の形式が違う");
   }
@@ -389,12 +406,14 @@ static const char *X; /* 変換する ASCII 文字列 */
 static int N;
 static const float *LP; /* log 確率 [N][V] */
 static double best[MAXLEN + 1];
-static int back[MAXLEN + 1], lab[MAXLEN + 1][MAXLEN]; /* lab[q][i]: q に入る最良の辺が位置 i に置く文字 */
+static int back[MAXLEN + 1], lab[MAXLEN + 1][MAXLEN]; /* lab[q][i]: q に入る最良の辺が位置 i に見せる文字 */
+static unsigned char grp[MAXLEN + 1][MAXLEN]; /* grp[q][i]: 位置 i で編集の単位 (かたまり) が始まるか */
 static Step steps[MAXLEN][32];
 static int nsteps[MAXLEN];
 
-/* 辺 p -> q。ids[0..q-p) は各打鍵に置く文字 (0 は何も出さない、-1 は出せない字) */
-static void relax(int p, int q, const int *ids, double pen) {
+/* 辺 p -> q。ids[0..q-p) は各打鍵に置く文字 (0 は何も出さない、-1 は出せない字) で、点数はこれで付ける。
+ * 見せるときは disp に置き直し、st[i] が 1 の打鍵からかたまりを始める (NULL なら ids のまま、p だけで始める) */
+static void relax_as(int p, int q, const int *ids, const int *disp, const unsigned char *st, double pen) {
   double sc = -pen;
   for (int i = p; i < q; i++) {
     if (ids[i - p] < 0) return;
@@ -402,9 +421,13 @@ static void relax(int p, int q, const int *ids, double pen) {
   }
   if (best[p] + sc > best[q]) {
     best[q] = best[p] + sc; back[q] = p;
-    memcpy(lab[q] + p, ids, (q - p) * sizeof(int));
+    memcpy(lab[q] + p, disp ? disp : ids, (q - p) * sizeof(int));
+    if (st) memcpy(grp[q] + p, st, q - p);
+    else { memset(grp[q] + p, 0, q - p); grp[q][p] = 1; }
   }
 }
+
+static void relax(int p, int q, const int *ids, double pen) { relax_as(p, q, ids, NULL, NULL, pen); }
 
 static void add_step(int p, int u, int end) {
   if (nsteps[p] < 32) steps[p][nsteps[p]++] = (Step){ u, end };
@@ -432,14 +455,18 @@ static void find_steps(int p) {
     add_step(p, unit_tu, p + 1);
 }
 
-/* 辞書の語 w を、読みを打った道 path に置く (decode.py の labels)。置けたら辺を足す */
+/* 辞書の語 w を、読みを打った道 path に置く (decode.py の labels)。置けたら辺を足す。
+ * 点数は学習時の置き方 (漢字の連なりは先頭の打鍵から 1 字ずつ) で付ける。見せるときは、漢字の連なりの
+ * 読みのかな1単位を字数で割り振り、各字をその最初の打鍵に置いて、そこからかたまりを始める
+ * (漢字 kanji なら 漢 = kan, 字 = ji。BS で 1 字消すと、その読みの分だけローマ字が消える) */
 static void place(int p, int q, const PathStep *path, int depth, const Word *w) {
-  static int sa[MAXK], sb[MAXK], head[MAXK], ids[MAXLEN];
+  static int sa[MAXK], sb[MAXK], head[MAXK], ids[MAXLEN], disp[MAXLEN], us[MAXK];
+  static unsigned char st[MAXLEN];
   int K = 0, i = 0, u = 0;
   const int *x = pool + w->off;
   for (int d = 0; d < depth; d++)
     for (int j = 0; j < units[path[d].u].n; j++) { sa[K] = path[d].a; sb[K] = path[d].b; head[K++] = j == 0; }
-  for (int j = p; j < q; j++) ids[j - p] = 0;
+  for (int j = p; j < q; j++) ids[j - p] = disp[j - p] = st[j - p] = 0;
   for (int np = *x++; np--;) {
     int run = x[0], pk = x[1], ns = x[2], e;
     const int *s = x + 3;
@@ -448,20 +475,33 @@ static void place(int p, int q, const PathStep *path, int depth, const Word *w) 
     e = i + pk;
     if (e > K || (e < K && !head[e])) return;
     if (run) {
+      int k = 0, at = -1, ok = 1;
       if (ns > sb[e - 1] - sa[i]) return;
       for (int j = 0; j < ns; j++) ids[sa[i] + j - p] = s[j];
+      for (int t = i; t < e; t++) if (head[t]) us[k++] = t;
+      for (int j = 0; j < ns && ok; j++) { /* 字 j に読みの単位 [lo, hi) を割り振る */
+        int lo = (j * k + ns - 1) / ns, hi = ((j + 1) * k + ns - 1) / ns, b = lo < hi ? sa[us[lo]] : -1;
+        if (b > at) st[b - p] = 1; else b = at + 1; /* 割り振る単位がなければ前の字のかたまりに入れる */
+        if (b >= sb[e - 1]) ok = 0; else disp[(at = b) - p] = s[j];
+      }
+      if (!ok) { /* 置けなければ学習時の置き方で、連なり全体を 1 つのかたまりにする */
+        for (int t = sa[i]; t < sb[e - 1]; t++) disp[t - p] = st[t - p] = 0;
+        for (int j = 0; j < ns; j++) disp[sa[i] + j - p] = s[j];
+        st[sa[i] - p] = 1;
+      }
     } else {
       if (ns != pk) return;
       for (int j = 0; j < ns; j++) {
         u = head[i + j] ? 0 : u + 1;
         if (sa[i + j] + u >= sb[i + j]) return;
-        ids[sa[i + j] + u - p] = s[j];
+        ids[sa[i + j] + u - p] = disp[sa[i + j] + u - p] = s[j];
+        if (head[i + j]) st[sa[i + j] - p] = 1;
       }
     }
     i = e;
   }
   if (i != K) return;
-  relax(p, q, ids, -PRIOR * log(w->count));
+  relax_as(p, q, ids, disp, st, -PRIOR * log(w->count));
 }
 
 /* 位置 p から辞書の読みをたどる。k[0..kl) はここまでの読み */
@@ -485,8 +525,9 @@ static void search(int p, int q, char *k, int kl, PathStep *path, int depth) {
   }
 }
 
-/* s[0..n) を辞書で縛って変換し、各打鍵に置く文字を ids に入れる。logit は log 確率に書き換える */
-static void decode(const char *s, int n, float *logit, int *ids) {
+/* s[0..n) を辞書で縛って変換し、各打鍵に置く文字を ids に、かたまりの始まりを st に入れる。
+ * logit は log 確率に書き換える */
+static void decode(const char *s, int n, float *logit, int *ids, unsigned char *st) {
   static char k[4 * MAXK];
   static PathStep path[MAXK];
   X = s; N = n; LP = logit;
@@ -524,59 +565,245 @@ static void decode(const char *s, int n, float *logit, int *ids) {
     relax(p, p + 1, &a, FALLBACK);
   }
   for (int q = n; q > 0; q = back[q])
-    for (int i = back[q]; i < q; i++) ids[i] = lab[q][i];
+    for (int i = back[q]; i < q; i++) { ids[i] = lab[q][i]; st[i] = grp[q][i]; }
+}
+
+/* ---- 逆変換 (日本語 -> ローマ字) ----
+ * 手前の日本語を文脈としてモデルに渡すため。辞書の語の表記で区切り (回数の多い語の並びほどよい)、
+ * 読みを学習時の素直な打ち方 (nvimjap の align.PLAIN) でローマ字にする。読めない字は落とす
+ */
+
+/* かな -> ローマ字 (nvimjap の make_pairs.BASE) */
+static const char *KANA_ROMA =
+  "あ a い i う u え e お o か ka き ki く ku け ke こ ko さ sa し si す su せ se そ so た ta ち ti つ tu て te と to "
+  "な na に ni ぬ nu ね ne の no は ha ひ hi ふ hu へ he ほ ho ま ma み mi む mu め me も mo ら ra り ri る ru れ re ろ ro "
+  "が ga ぎ gi ぐ gu げ ge ご go ざ za じ zi ず zu ぜ ze ぞ zo だ da ぢ di づ du で de ど do ば ba び bi ぶ bu べ be ぼ bo "
+  "ぱ pa ぴ pi ぷ pu ぺ pe ぽ po や ya ゆ yu よ yo わ wa を wo ゐ wyi ゑ wye ゔ vu ぁ xa ぃ xi ぅ xu ぇ xe ぉ xo "
+  "ゃ xya ゅ xyu ょ xyo ゎ xwa ゕ xka ゖ xke "
+  "きゃ kya きゅ kyu きょ kyo きぇ kye しゃ sya しゅ syu しょ syo しぇ sye ちゃ tya ちゅ tyu ちょ tyo ちぇ tye "
+  "にゃ nya にゅ nyu にょ nyo にぇ nye ひゃ hya ひゅ hyu ひょ hyo ひぇ hye みゃ mya みゅ myu みょ myo みぇ mye "
+  "りゃ rya りゅ ryu りょ ryo りぇ rye ぎゃ gya ぎゅ gyu ぎょ gyo ぎぇ gye じゃ zya じゅ zyu じょ zyo じぇ zye "
+  "ぢゃ dya ぢゅ dyu ぢょ dyo ぢぇ dye びゃ bya びゅ byu びょ byo びぇ bye ぴゃ pya ぴゅ pyu ぴょ pyo ぴぇ pye "
+  "ふぁ fa ふぃ fi ふぇ fe ふぉ fo てぃ thi でぃ dhi でゅ dhu とぅ twu どぅ dwu うぃ wi うぇ we うぉ uxo "
+  "ゔぁ va ゔぃ vi ゔぇ ve ゔぉ vo つぁ tsa つぇ tse つぉ tso くぉ qo";
+static const char *PUNCT_ROMA = "、 , 。 . 「 [ 」 ] ・ / ー - 〜 ~";
+
+typedef struct { int a, b; char ro[5]; } Kana; /* かな 1 字か 2 字 (b) -> ローマ字 */
+static Kana kanas[256];
+static int nkanas;
+
+typedef struct { const char *s, *reading; int len, count; } Surf; /* 表記 -> 一番多い読み */
+static Surf *surfs;
+static size_t surf_cap = 1 << 19;
+static int surf_maxw = 1;
+static double surf_total = 1;
+
+static int hira(int cp) { return cp >= 0x30a1 && cp <= 0x30f6 ? cp - 0x60 : cp; }
+
+static void load_kana(void) {
+  char buf[4096], *tok, *save;
+  for (int t = 0; t < 2; t++) {
+    snprintf(buf, sizeof buf, "%s", t ? PUNCT_ROMA : KANA_ROMA);
+    for (tok = strtok_r(buf, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
+      Kana *k = kanas + nkanas++;
+      int n = utf8(tok, &k->a);
+      k->b = 0;
+      if (tok[n]) utf8(tok + n, &k->b);
+      snprintf(k->ro, sizeof k->ro, "%s", strtok_r(NULL, " ", &save));
+    }
+  }
+}
+
+static const char *kana_ro(int a, int b) {
+  for (int i = 0; i < nkanas; i++)
+    if (kanas[i].a == a && kanas[i].b == b) return kanas[i].ro;
+  return NULL;
+}
+
+static uint32_t fnv(const char *s, int n) {
+  uint32_t h = 2166136261u;
+  for (int i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 16777619u;
+  return h;
+}
+
+static Surf *surf_slot(const char *s, int n) {
+  size_t i = fnv(s, n) & (surf_cap - 1);
+  while (surfs[i].s && !(surfs[i].len == n && !memcmp(surfs[i].s, s, n))) i = (i + 1) & (surf_cap - 1);
+  return surfs + i;
+}
+
+static size_t nsurf;
+static void surf_add(const char *s, const char *reading, int count) {
+  Surf *x;
+  int n = (int)strlen(s), w = 0;
+  if (!surfs) surfs = calloc(surf_cap, sizeof(Surf));
+  if (2 * nsurf >= surf_cap) die("辞書の語が多すぎる");
+  x = surf_slot(s, n);
+  surf_total += count;
+  if (!x->s) { x->s = strdup(s); x->len = n; nsurf++; }
+  else if (x->count >= count) return;
+  x->reading = reading; x->count = count;
+  for (const char *p = s; *p; w++) { int cp; p += utf8(p, &cp); }
+  if (w > surf_maxw) surf_maxw = w < 24 ? w : 24;
+}
+
+/* かな (カタカナ・ASCII・記号まじり) をローマ字にして out に足す。足したバイト数を返す */
+static int romanize(const int *cp, int n, char *out) {
+  int m = 0;
+  for (int i = 0; i < n; i++) {
+    int c = hira(cp[i]), d = i + 1 < n ? hira(cp[i + 1]) : 0;
+    const char *r;
+    if (c < 0x80) { out[m++] = (char)c; continue; }
+    if (c >= 0xff01 && c <= 0xff5e) { out[m++] = (char)(c - 0xfee0); continue; } /* 全角英数 */
+    if (c == 0x3000) { out[m++] = ' '; continue; }
+    if (c == 0x3063) { /* っ: 次の子音を重ねる */
+      const char *nx = i + 2 < n ? kana_ro(d, hira(cp[i + 2])) : NULL;
+      if (!nx) nx = kana_ro(d, 0);
+      if (nx && !strchr("aiueonx", nx[0])) out[m++] = nx[0];
+      else { memcpy(out + m, "xtu", 3); m += 3; }
+      continue;
+    }
+    if (c == 0x3093) { /* ん */
+      const char *q = d >= 0x3041 && d <= 0x3096 ? kana_ro(d, 0) : NULL; /* 記号の前も nn */
+      int nn = !q || strchr("aiueoy", q[0]) || (d >= 0x306a && d <= 0x306e); /* な行の前も nn */
+      memcpy(out + m, "nn", 1 + nn); m += 1 + nn;
+      continue;
+    }
+    if (d && (r = kana_ro(c, d))) i++;
+    else if (!(r = kana_ro(c, 0))) continue;
+    memcpy(out + m, r, strlen(r)); m += (int)strlen(r);
+  }
+  return m;
+}
+
+static int is_kana(int c) {
+  c = hira(c);
+  return (c >= 0x3041 && c <= 0x3096) || c == 0x30fc;
+}
+
+/* ASCII 以外の s[0..n) をローマ字にして out に入れる (out は 4n + 16 バイト)。バイト数を返す */
+static int reverse(const char *s, int n, char *out) {
+  int L = 0, m = 0, nk = 0, *off = alloc((n + 1) * sizeof(int)), *cps = alloc((n + 1) * sizeof(int));
+  int *back_ = alloc((n + 1) * sizeof(int)), *kind = alloc((n + 1) * sizeof(int)), *kana = alloc((4 * n + 16) * sizeof(int));
+  const char **rd = alloc((n + 1) * sizeof(char *));
+  double *bst = alloc((n + 1) * sizeof(double)), lt = log(surf_total);
+  for (int i = 0; i < n; L++) { off[L] = i; i += utf8(s + i, &cps[L]); }
+  off[L] = n;
+  bst[0] = 0;
+  for (int i = 1; i <= L; i++) bst[i] = 1e300;
+  for (int i = 0; i < L; i++) {
+    int c = hira(cps[i]);
+    double one;
+    if (bst[i] >= 1e300) continue;
+    for (int w = 1; surfs && w <= surf_maxw && i + w <= L; w++) {
+      Surf *x = surf_slot(s + off[i], off[i + w] - off[i]);
+      if (x->s && bst[i] + lt - log(x->count) < bst[i + w]) {
+        bst[i + w] = bst[i] + lt - log(x->count); back_[i + w] = i; kind[i + w] = 1; rd[i + w] = x->reading;
+      }
+    }
+    /* 1 字: かなはそのまま、記号は 0、読めない字は落とす */
+    if (is_kana(c)) one = lt + 3;
+    else if (c < 0x80 || (c >= 0xff01 && c <= 0xff5e) || c == 0x3000 || kana_ro(c, 0)) one = 0;
+    else one = lt + 10;
+    if (bst[i] + one < bst[i + 1]) {
+      bst[i + 1] = bst[i] + one; back_[i + 1] = i;
+      kind[i + 1] = one == lt + 10 ? 0 : 2;
+    }
+  }
+  /* 後ろからたどった語を前から並べ、読みのかなをつなげてローマ字にする */
+  {
+    int *path = alloc((L + 1) * sizeof(int)), np = 0;
+    for (int q = L; q > 0; q = back_[q]) path[np++] = q;
+    while (np--) {
+      int q = path[np], p = back_[q];
+      if (kind[q] == 1)
+        for (const char *r = rd[q]; *r;) r += utf8(r, &kana[nk++]);
+      else if (kind[q] == 2) kana[nk++] = cps[p];
+    }
+    free(path);
+  }
+  m = romanize(kana, nk, out);
+  free(off); free(cps); free(back_); free(kind); free(kana); free(rd); free(bst);
+  return m;
 }
 
 /* ---- 文字列の処理 ---- */
 
-static void convert_chunk(const char *s, int n) {
-  int ids[MAXLEN];
+static int out_groups, use_ctx, out_rev; /* 要求の印 g, c, r */
+
+/* ASCII だけの s[0..n) を変換して、各打鍵の文字を ids に、かたまりの始まりを st に入れる */
+static void convert_chunk(const char *s, int n, int *ids, unsigned char *st) {
   float *logit;
   if (n <= 0) return;
   logit = alloc((size_t)n * V * sizeof(float));
   predict(s, n, logit);
-  if (has_dict) decode(s, n, logit, ids);
+  if (has_dict) decode(s, n, logit, ids, st);
   else
     for (int i = 0; i < n; i++) { /* 各打鍵の 1 番 */
       const float *l = logit + (size_t)i * V;
-      ids[i] = 0;
+      ids[i] = 0; st[i] = 1;
       for (int c = 1; c < V; c++) if (l[c] > l[ids[i]]) ids[i] = c;
     }
   free(logit);
-  for (int i = 0; i < n; i++) {
-    fputs(chars[ids[i]], stdout);
-    if (per_pos) putchar(0x1f);
-  }
 }
 
 /* ASCII だけの s[0..n) を MAXLEN 以下に区切って変換する。なるべく . ! ? の後で切る */
-static void convert_ascii(const char *s, int n) {
+static void convert_ascii(const char *s, int n, int *ids, unsigned char *st) {
   int cur = 0, i = 0; /* s[cur..i) がまだ変換していない部分 */
   while (i < n) {
     int e = i;
     while (e < n && !strchr(".!?", s[e])) e++;
     if (e < n) e++;
     if (e - i > MAXLEN) { /* 1文が長すぎる */
-      convert_chunk(s + cur, i - cur);
-      convert_chunk(s + i, MAXLEN);
+      convert_chunk(s + cur, i - cur, ids + cur, st + cur);
+      convert_chunk(s + i, MAXLEN, ids + i, st + i);
       cur = i = i + MAXLEN;
       continue;
     }
-    if (e - cur > MAXLEN) { convert_chunk(s + cur, i - cur); cur = i; }
+    if (e - cur > MAXLEN) { convert_chunk(s + cur, i - cur, ids + cur, st + cur); cur = i; }
     i = e;
   }
-  convert_chunk(s + cur, n - cur);
+  convert_chunk(s + cur, n - cur, ids + cur, st + cur);
 }
 
+/* s を変換して書き出す。ASCII 以外の字はモデルに渡さずそのまま残し、そこで文脈を切る。
+ * c の要求では、ASCII 以外の字をローマ字に戻して文脈としてつなげる (その字の出力はその字のまま)。
+ * r の要求では、ローマ字に戻した文字列を返す */
 static void convert(const char *s) {
-  while (*s) {
-    int n = 0, ascii = !(*s & 0x80), blank = 1;
-    for (; s[n] && (!(s[n] & 0x80)) == ascii; n++) if (!strchr(" \t\r\v\f", s[n])) blank = 0;
-    if (ascii && !blank) convert_ascii(s, n);
-    else if (!per_pos) fwrite(s, 1, n, stdout);
-    else for (int i = 0; i < n; i++) { putchar(s[i]); putchar(0x1f); }
-    s += n;
+  int n = (int)strlen(s), m = 0, *pos = alloc((n + 1) * sizeof(int)), *ids;
+  char *R = alloc(4 * (size_t)n + 16);
+  unsigned char *st;
+  for (int i = 0; i < n;) {
+    int j = i;
+    if (!(s[i] & 0x80)) { pos[i] = m; R[m++] = s[i++]; continue; }
+    while (j < n && s[j] & 0x80) pos[j++] = -1;
+    if (use_ctx && has_dict) m += reverse(s + i, j - i, R + m);
+    else if (out_rev) m += reverse(s + i, j - i, R + m);
+    else R[m++] = (char)0x80; /* 文脈を切る印 */
+    i = j;
   }
+  if (out_rev) {
+    fwrite(R, 1, m, stdout);
+    free(pos); free(R);
+    return;
+  }
+  ids = alloc((m + 1) * sizeof(int));
+  st = alloc(m + 1);
+  for (int i = 0; i < m;) { /* 空白だけの部分と印は変換せずそのまま (ids = -1) */
+    int j = i, blank = 1;
+    for (; j < m && !(R[j] & 0x80); j++) if (!strchr(" \t\r\v\f", R[j])) blank = 0;
+    if (j == i) j++;
+    if (blank || R[i] & 0x80) for (int k = i; k < j; k++) { ids[k] = -1; st[k] = 1; }
+    else convert_ascii(R + i, j - i, ids + i, st + i);
+    i = j;
+  }
+  for (int i = 0; i < n; i++) {
+    int k = pos[i];
+    if (per_pos && out_groups && (k < 0 || st[k])) putchar(0x1d);
+    if (k >= 0 && ids[k] >= 0) fputs(chars[ids[k]], stdout); else putchar(s[i]);
+    if (per_pos) putchar(0x1f);
+  }
+  free(pos); free(R); free(ids); free(st);
 }
 
 int main(int argc, char **argv) {
@@ -585,13 +812,17 @@ int main(int argc, char **argv) {
   ssize_t n;
   if (argc < 2 || argc > 3) die("使い方: romakan <model.bin> [<dict.txt>]");
   load(argv[1]);
+  load_kana();
   if (argc == 3) load_dict(argv[2]);
   puts("ready"); fflush(stdout);
   while ((n = getline(&line, &cap, stdin)) > 0) { /* nvim が終了すると EOF になる */
     if (line[n - 1] == '\n') line[n - 1] = 0;
-    char *text = strchr(line, '\t');
+    char *text = strchr(line, '\t'), *f = line;
     if (!text) continue;
-    per_pos = text > line && text[-1] == 'p';
+    while (f < text && *f >= '0' && *f <= '9') f++;
+    *text = 0;
+    per_pos = !!strchr(f, 'p'); out_groups = !!strchr(f, 'g'); use_ctx = !!strchr(f, 'c'); out_rev = !!strchr(f, 'r');
+    *text = '\t';
     fwrite(line, 1, ++text - line, stdout);
     convert(text);
     putchar('\n'); fflush(stdout);
