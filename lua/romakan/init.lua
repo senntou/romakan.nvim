@@ -1,7 +1,7 @@
 -- romakan: ローマ字 -> 漢字かな交じり文の変換 (文字単位 BERT を C で推論する。csrc/romakan.c)
 --   convert_before_cursor(): カーソル直前のローマ字（直前の日本語の後ろ、なければ行頭からカーソルまで）を
 --     変換する。キーは設定側で insert モードに割り当てる（README の例では <C-k>）
---   :RomakanAuto: 打つそばから変換して重ねて表示し、insert モードを抜けたら確定する (auto.lua)
+--   :RomakanAuto: 打つそばから変換して本文を書き換え、insert モードを抜けたら確定する (auto.lua)
 --   英字はそのまま残るので koregitdepushsiteoite. のように混ぜて打てる
 --   u で変換前のローマ字に戻せる
 local auto = require("romakan.auto")
@@ -23,7 +23,10 @@ M.opts = {
     delay = 300, -- ms。入力が止まってこれだけたったら変換する
     max_delay = 1500, -- ms。打ち続けていても、この間隔では変換する (nil で無効)
     raw_tail = 5, -- 打っているところの、カーソルの手前この字数はローマ字のまま見せる
-    sentence_break = true, -- 前の行が . ! ? で終わっていたら、その行を文脈に入れない
+    sentence_break = true, -- 前の行が . ! ? で終わっていたら、その行を文脈に入れない (context_lines が 0 のとき)
+    -- 前のこの行数までは、日本語で書いてある行もローマ字に戻して文脈に入れる。0 なら入れない
+    -- (未確定部分と、確定したときのローマ字を覚えている行は、行数によらず文脈に入れる)
+    context_lines = 0,
     max_pending = 448, -- 未確定部分の合計がこれを超えたら、古い方から確定する
     commit_distance = 3, -- カーソルの行からこれより多く離れた行の未確定部分は確定する
     hl = "RomakanPending", -- 未確定部分の表示（既定は下線）
